@@ -1,0 +1,108 @@
+{
+    "_comment": "DO NOT EDIT: FILE GENERATED AUTOMATICALLY BY PTERODACTYL PANEL - PTERODACTYL.IO",
+    "meta": {
+        "version": "PTDL_v2",
+        "update_url": null
+    },
+    "exported_at": "2026-07-18T16:43:51+02:00",
+    "name": "Curseforge (Auto-Update)",
+    "author": "admin@gamingduces.de",
+    "description": "Laedt ein CurseForge Server-Pack automatisch per Name/ID/Link (CurseForge API) oder per direkter ZIP-URL, entpackt, setzt EULA, erstellt start.sh (Auto-Erkennung Fabric/Forge/server.jar/startserver.sh). Optional: Update-Check bei jedem Server-Start.",
+    "features": null,
+    "docker_images": {
+        "Java 8": "ghcr.io/pterodactyl/yolks:java_8",
+        "Java 11": "ghcr.io/pterodactyl/yolks:java_11",
+        "Java 16": "ghcr.io/pterodactyl/yolks:java_16",
+        "Java 17": "ghcr.io/pterodactyl/yolks:java_17",
+        "Java 18": "ghcr.io/pterodactyl/yolks:java_18",
+        "Java 21": "ghcr.io/pterodactyl/yolks:java_21",
+        "Java 25": "ghcr.io/ptero-eggs/yolks:java_25"
+    },
+    "file_denylist": [],
+    "startup": "/bin/bash ./start.sh",
+    "config": {
+        "files": "{\r\n    \"server.properties\": {\r\n        \"parser\": \"properties\",\r\n        \"find\": {\r\n            \"server-ip\": \"0.0.0.0\",\r\n            \"server-port\": \"{{server.build.default.port}}\",\r\n            \"query.port\": \"{{server.build.default.port}}\"\r\n        }\r\n    }\r\n}",
+        "startup": "{\r\n    \"done\": \")! For help, type \"\r\n}",
+        "logs": "{}",
+        "stop": "stop"
+    },
+    "scripts": {
+        "installation": {
+            "script": "#!/bin/bash\nset -euo pipefail\n\nDEST=\"/home/container\"\n[ -d \"$DEST\" ] || DEST=\"/mnt/server\"\n\nexec > >(tee -a \"$DEST/INSTALL.log\") 2>&1 || true\ncd \"$DEST\"\n\n: \"${AUTO_EULA:=true}\"\n: \"${CF_SERVER_PACK_URL:=}\"\n: \"${CF_API_KEY:=}\"\n: \"${CF_MODPACK_SOURCE:=}\"\n\nif [ -z \"$CF_SERVER_PACK_URL\" ] && { [ -z \"$CF_API_KEY\" ] || [ -z \"$CF_MODPACK_SOURCE\" ]; }; then\n  echo \"FEHLER: Entweder CF_SERVER_PACK_URL setzen ODER CF_API_KEY + CF_MODPACK_SOURCE (Name/ID/Link).\"\n  exit 1\nfi\n\napt-get update\napt-get install -y --no-install-recommends curl unzip ca-certificates rsync\nrm -rf /var/lib/apt/lists/*\n\necho \"==> Alte Stage-Verzeichnisse entfernen...\"\nfind \"$DEST\" -maxdepth 1 -mindepth 1 \\( -name \"_incoming\" -o -name \".cfstage.*\" \\) -exec rm -rf {} + || true\n\necho \"==> Helper-Verzeichnis vorbereiten...\"\nmkdir -p \"$DEST/.cf-helpers\"\n\necho \"==> Lade statisches jq (fuer JSON-Parsing zur Laufzeit, auch im Runtime-Container)...\"\ncurl -fL --retry 5 -o \"$DEST/.cf-helpers/jq\" \\\n  \"https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-linux-amd64\"\nchmod +x \"$DEST/.cf-helpers/jq\"\n\necho \"==> Schreibe Helper-Scripts...\"\n\ncat > \"$DEST/.cf-helpers/resolve.sh\" <<'EOF_RESOLVE'\n#!/bin/bash\n# CurseForge resolve helpers - wird von update.sh gesourced\n\nCF_HELPER_DIR=\"$(cd \"$(dirname \"${BASH_SOURCE[0]}\")\" && pwd)\"\nJQ_BIN=\"$CF_HELPER_DIR/jq\"\nCF_API=\"https://api.curseforge.com/v1\"\nCF_GAME_ID=432\nCF_CLASS_MODPACK=4471\n\ncf_api_get() {\n  local url=\"$1\" tmp status attempt=1 max_attempts=4 delay=3\n  while [ \"$attempt\" -le \"$max_attempts\" ]; do\n    tmp=\"$(mktemp)\"\n    status=\"$(curl -sS -o \"$tmp\" -w '%{http_code}' -H \"x-api-key: ${CF_API_KEY}\" -H \"Accept: application/json\" \"$url\")\"\n    if [ \"$status\" = \"200\" ]; then\n      cat \"$tmp\"\n      rm -f \"$tmp\"\n      return 0\n    fi\n    echo \"==> CF-API Fehler HTTP $status (Versuch $attempt/$max_attempts) bei: $url\" >&2\n    if [ -s \"$tmp\" ]; then\n      echo \"==> Response-Body: $(cat \"$tmp\")\" >&2\n    else\n      echo \"==> Response-Body: (leer - vermutlich kurzzeitiges Rate-Limit/CDN-Block)\" >&2\n    fi\n    rm -f \"$tmp\"\n    if [ \"$attempt\" -lt \"$max_attempts\" ]; then\n      echo \"==> Warte ${delay}s und versuche erneut...\" >&2\n      sleep \"$delay\"\n      delay=$((delay * 2))\n    fi\n    attempt=$((attempt + 1))\n  done\n  echo \"==> Key-Laenge: ${#CF_API_KEY} Zeichen, beginnt mit: ${CF_API_KEY:0:6}...\" >&2\n  return 1\n}\n\n# Erkennt ob CF_MODPACK_SOURCE eine ID, ein Slug oder eine volle URL ist\ncf_parse_source() {\n  local src=\"$1\"\n  if [[ \"$src\" =~ ^[0-9]+$ ]]; then\n    echo \"id:$src\"\n    return\n  fi\n  if [[ \"$src\" == *curseforge.com* ]]; then\n    local clean=\"${src%%\\?*}\"\n    clean=\"${clean%/}\"\n    echo \"slug:${clean##*/}\"\n    return\n  fi\n  echo \"slug:$src\"\n}\n\ncf_resolve_mod_id() {\n  local kind=\"${1%%:*}\" value=\"${1#*:}\"\n  if [ \"$kind\" = \"id\" ]; then\n    echo \"$value\"\n    return\n  fi\n  local resp\n  resp=\"$(cf_api_get \"${CF_API}/mods/search?gameId=${CF_GAME_ID}&classId=${CF_CLASS_MODPACK}&slug=${value}\")\"\n  \"$JQ_BIN\" -r '.data[0].id // empty' <<<\"$resp\"\n}\n\n# Gibt \"FILE_ID|DOWNLOAD_URL\" des neuesten Server-Pack-Files aus\ncf_latest_server_pack() {\n  local mod_id=\"$1\"\n  local files_resp latest_file server_file_id server_resp dl_url file_id\n\n  files_resp=\"$(cf_api_get \"${CF_API}/mods/${mod_id}/files?pageSize=50\")\"\n  latest_file=\"$(\"$JQ_BIN\" -c '[.data[] | select(.serverPackFileId != null)] | sort_by(.fileDate) | last // empty' <<<\"$files_resp\")\"\n\n  if [ -z \"$latest_file\" ]; then\n    echo \"Kein Server-Pack-File fuer diesen Modpack gefunden (serverPackFileId fehlt bei allen Files).\" >&2\n    return 1\n  fi\n\n  server_file_id=\"$(echo \"$latest_file\" | \"$JQ_BIN\" -r '.serverPackFileId')\"\n  server_resp=\"$(cf_api_get \"${CF_API}/mods/${mod_id}/files/${server_file_id}\")\"\n  dl_url=\"$(echo \"$server_resp\" | \"$JQ_BIN\" -r '.data.downloadUrl // empty')\"\n  file_id=\"$(echo \"$server_resp\" | \"$JQ_BIN\" -r '.data.id')\"\n\n  if [ -z \"$dl_url\" ]; then\n    local dlresp\n    dlresp=\"$(cf_api_get \"${CF_API}/mods/${mod_id}/files/${server_file_id}/download-url\")\"\n    dl_url=\"$(\"$JQ_BIN\" -r '.data' <<<\"$dlresp\")\"\n  fi\n\n  if [ -z \"$dl_url\" ] || [ \"$dl_url\" = \"null\" ]; then\n    echo \"Konnte keine Download-URL aufloesen (Autor hat Distribution evtl. deaktiviert).\" >&2\n    return 1\n  fi\n\n  echo \"${file_id}|${dl_url}\"\n}\nEOF_RESOLVE\n\ncat > \"$DEST/.cf-helpers/detect-start-cmd.sh\" <<'EOF_DETECT'\n#!/bin/bash\n# Ermittelt STARTUP_CMD basierend auf entpackten Dateien im gegebenen Verzeichnis\n# Setzt globale Variable STARTUP_CMD, JVM_FLAGS/SERVER_MEM bleiben als $-Referenzen\n# erhalten und werden erst beim tatsaechlichen Start expandiert.\n\ndetect_start_cmd() {\n  local dest=\"$1\"\n  STARTUP_CMD=\"\"\n\n  if [ -f \"$dest/startserver.sh\" ]; then\n    chmod +x \"$dest/startserver.sh\" || true\n    STARTUP_CMD='/bin/bash startserver.sh'\n  fi\n\n  if [ -z \"$STARTUP_CMD\" ] && [ -f \"$dest/fabric-server-launch.jar\" ]; then\n    STARTUP_CMD='java ${JVM_FLAGS} -Xms${SERVER_MEM} -Xmx${SERVER_MEM} -jar fabric-server-launch.jar nogui'\n  fi\n\n  if [ -z \"$STARTUP_CMD\" ]; then\n    local jar jar_basename\n    jar=\"$(ls -1 \"$dest\"/neoforge-*-server.jar \"$dest\"/neoforge-*-universal.jar \"$dest\"/forge*-server.jar \"$dest\"/forge*universal*.jar \"$dest\"/server.jar 2>/dev/null | head -n1 || true)\"\n    if [ -n \"${jar:-}\" ]; then\n      jar_basename=\"$(basename \"$jar\")\"\n      STARTUP_CMD=\"java \\${JVM_FLAGS} -Xms\\${SERVER_MEM} -Xmx\\${SERVER_MEM} -jar \\\"${jar_basename}\\\" nogui\"\n    fi\n  fi\n\n  [ -n \"$STARTUP_CMD\" ]\n}\nEOF_DETECT\n\ncat > \"$DEST/.cf-helpers/update.sh\" <<'EOF_UPDATE'\n#!/bin/bash\nset -euo pipefail\n\nHELPERS=\"$(cd \"$(dirname \"${BASH_SOURCE[0]}\")\" && pwd)\"\nDEST=\"$(cd \"$HELPERS/..\" && pwd)\"\n# shellcheck source=/dev/null\nsource \"$HELPERS/resolve.sh\"\n# shellcheck source=/dev/null\nsource \"$HELPERS/detect-start-cmd.sh\"\n\nMODE=\"${1:---force}\"   # --force | --if-changed\ncd \"$DEST\"\n\n# Defensive: Whitespace/CR entfernen falls beim Copy-Paste ins Panel mitgekommen\nif [ -n \"${CF_API_KEY:-}\" ]; then\n  CF_API_KEY=\"$(printf '%s' \"$CF_API_KEY\" | tr -d '\\r\\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')\"\n  export CF_API_KEY\nfi\n\n# --- 1) Download-URL ermitteln ---\nif [ -n \"${CF_SERVER_PACK_URL:-}\" ]; then\n  PKG_URL=\"$CF_SERVER_PACK_URL\"\n  FILE_ID=\"manual-url\"\nelse\n  if [ -z \"${CF_API_KEY:-}\" ] || [ -z \"${CF_MODPACK_SOURCE:-}\" ]; then\n    echo \"FEHLER: CF_API_KEY und CF_MODPACK_SOURCE muessen gesetzt sein (oder alternativ CF_SERVER_PACK_URL manuell).\"\n    exit 1\n  fi\n  echo \"==> Loese Modpack-Quelle auf: $CF_MODPACK_SOURCE\"\n  PARSED=\"$(cf_parse_source \"$CF_MODPACK_SOURCE\")\"\n  MOD_ID=\"$(cf_resolve_mod_id \"$PARSED\")\"\n  if [ -z \"$MOD_ID\" ] || [ \"$MOD_ID\" = \"null\" ]; then\n    echo \"FEHLER: Modpack nicht gefunden fuer '$CF_MODPACK_SOURCE'.\"\n    exit 1\n  fi\n  echo \"==> Mod-ID: $MOD_ID - suche neuestes Server-Pack...\"\n  RESULT=\"$(cf_latest_server_pack \"$MOD_ID\")\"\n  FILE_ID=\"${RESULT%%|*}\"\n  PKG_URL=\"${RESULT#*|}\"\nfi\n\necho \"==> Aktuelle File-ID: $FILE_ID\"\n\n# --- 2) Bei --if-changed: nur weiterlaufen wenn wirklich neu ---\nLAST_ID_FILE=\"$HELPERS/last_file_id\"\nif [ \"$MODE\" = \"--if-changed\" ] && [ -f \"$LAST_ID_FILE\" ]; then\n  LAST_ID=\"$(cat \"$LAST_ID_FILE\")\"\n  if [ \"$LAST_ID\" = \"$FILE_ID\" ] && [ \"$FILE_ID\" != \"manual-url\" ]; then\n    echo \"==> Kein Update noetig (File-ID unveraendert: $FILE_ID).\"\n    exit 0\n  fi\nfi\n\necho \"==> Update gefunden - lade & installiere...\"\n\n# --- 3) Download + entpacken + syncen ---\nfind \"$DEST\" -maxdepth 1 -mindepth 1 \\( -name \"_incoming\" -o -name \".cfstage.*\" \\) -exec rm -rf {} + || true\nWORKDIR=\"$(mktemp -d -p \"$DEST\" .cfstage.XXXXXX)\" || { echo \"mktemp failed\"; exit 1; }\nPKG=\"$WORKDIR/pack.zip\"\nUNPACK=\"$WORKDIR/unpacked\"\nmkdir -p \"$UNPACK\"\ntrap 'rm -rf \"$WORKDIR\" || true' EXIT\n\ncurl -fL -C - --retry 5 --connect-timeout 25 -H \"User-Agent: Mozilla/5.0\" -o \"$PKG\" \"$PKG_URL\"\n[ -s \"$PKG\" ] || { echo \"ZIP leer/fehlgeschlagen\"; exit 1; }\n\nunzip -qo \"$PKG\" -d \"$UNPACK\"\n\nTOPS=\"$(zipinfo -1 \"$PKG\" | awk -F/ 'NF{print $1}' | sort -u)\"\nif [ \"$(echo \"$TOPS\" | wc -l)\" -eq 1 ]; then\n  ONLY=\"$(echo \"$TOPS\")\"\n  if [ -d \"$UNPACK/$ONLY\" ]; then SRC=\"$UNPACK/$ONLY\"; else SRC=\"$UNPACK\"; fi\nelse\n  SRC=\"$UNPACK\"\nfi\n\nrsync -a \\\n  --delete --delete-after --force \\\n  --exclude '.cfstage.*/' \\\n  --exclude '.cf-helpers/' \\\n  --exclude '_incoming*/' \\\n  --exclude 'world*' \\\n  --exclude 'backups*' \\\n  --exclude '.ptero*' \\\n  --exclude 'logs' \\\n  --exclude 'server.properties' \\\n  --exclude 'whitelist.json' \\\n  --exclude 'allowlist.json' \\\n  --exclude 'ops.json' \\\n  --exclude 'banned-*.json' \\\n  --exclude 'usercache.json' \\\n  --exclude 'INSTALL.log' \\\n  --exclude 'CF-INSTALL-INFO.txt' \\\n  --exclude 'start.sh' \\\n  \"$SRC\"/ \"$DEST\"/\necho \"RSYNC_DONE\"\n\nfind \"$DEST\" -maxdepth 2 -type f -name \"*.sh\" -exec chmod +x {} + || true\n\n[ \"${AUTO_EULA:-true}\" = \"true\" ] && echo \"eula=true\" > \"$DEST/eula.txt\"\n\n# --- 4) Startkommando neu erkennen & fuer start.sh persistieren ---\necho \"==> Startroutine erkennen...\"\nif ! detect_start_cmd \"$DEST\"; then\n  echo \"FEHLER: Kein Startkommando gefunden.\"\n  exit 1\nfi\necho \"$STARTUP_CMD\" > \"$HELPERS/startup_cmd\"\n\necho \"$FILE_ID\" > \"$LAST_ID_FILE\"\n\n{\n  echo \"Source: ${CF_MODPACK_SOURCE:-manuell via CF_SERVER_PACK_URL}\"\n  echo \"File-ID: $FILE_ID\"\n  echo \"Updated: $(date -u +%FT%TZ)\"\n} > \"$DEST/CF-INSTALL-INFO.txt\"\n\necho \"OK\"\nEOF_UPDATE\n\nchmod +x \"$DEST/.cf-helpers/\"*.sh\n\necho \"==> Erst-Installation ueber update.sh...\"\n\"$DEST/.cf-helpers/update.sh\" --force\n\ncat > \"$DEST/start.sh\" <<'EOF_START'\n#!/bin/bash\nset -euo pipefail\ncd \"$(dirname \"$0\")\"\n\nif [ \"${AUTO_UPDATE_BOOT:-false}\" = \"true\" ] && [ -x \".cf-helpers/update.sh\" ]; then\n  echo \"==> Auto-Update-Check...\"\n  ./.cf-helpers/update.sh --if-changed || echo \"==> Update-Check fehlgeschlagen, starte mit aktuellem Stand weiter.\"\nfi\n\nif [ ! -f \".cf-helpers/startup_cmd\" ]; then\n  echo \"FEHLER: startup_cmd fehlt. Bitte einmal 'Reinstall' im Panel ausfuehren.\"\n  exit 1\nfi\n\nSTARTUP_CMD=\"$(cat .cf-helpers/startup_cmd)\"\nexec bash -c \"$STARTUP_CMD\"\nEOF_START\nchmod +x \"$DEST/start.sh\"\n\necho \"OK\"\n",
+            "container": "ghcr.io/pterodactyl/installers:debian",
+            "entrypoint": "bash"
+        }
+    },
+    "variables": [
+        {
+            "name": "CF_MODPACK_SOURCE",
+            "description": "Modpack-Name (Slug), Projekt-ID oder CurseForge-Link, z.B. 'all-the-mods-11' oder https://www.curseforge.com/minecraft/modpacks/all-the-mods-11. Erfordert CF_API_KEY. Alternativ CF_SERVER_PACK_URL manuell setzen.",
+            "env_variable": "CF_MODPACK_SOURCE",
+            "default_value": "",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|string",
+            "field_type": "text"
+        },
+        {
+            "name": "CF_API_KEY",
+            "description": "CurseForge API Key von console.curseforge.com (Etherite/Core API Client). Noetig wenn CF_MODPACK_SOURCE verwendet wird.",
+            "env_variable": "CF_API_KEY",
+            "default_value": "",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|string",
+            "field_type": "text"
+        },
+        {
+            "name": "CF_SERVER_PACK_URL",
+            "description": "Optional: Direkter Download-Link zur CurseForge ZIP (Server Files). Wenn gesetzt, hat dies Vorrang vor CF_MODPACK_SOURCE/CF_API_KEY.",
+            "env_variable": "CF_SERVER_PACK_URL",
+            "default_value": "",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|string",
+            "field_type": "text"
+        },
+        {
+            "name": "AUTO_UPDATE_BOOT",
+            "description": "Bei jedem Server-Start pruefen ob eine neuere Modpack-Version verfuegbar ist und ggf. automatisch aktualisieren (true/false). Reinstall im Panel aktualisiert immer, unabhaengig von diesem Wert.",
+            "env_variable": "AUTO_UPDATE_BOOT",
+            "default_value": "false",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|in:true,false",
+            "field_type": "text"
+        },
+        {
+            "name": "SERVER_MEM",
+            "description": "",
+            "env_variable": "SERVER_MEM",
+            "default_value": "4G",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|max:10",
+            "field_type": "text"
+        },
+        {
+            "name": "AUTO_EULA",
+            "description": "",
+            "env_variable": "AUTO_EULA",
+            "default_value": "true",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|in:true,false",
+            "field_type": "text"
+        },
+        {
+            "name": "JVM_FLAGS",
+            "description": "Zusaetzliche JVM-Flags.",
+            "env_variable": "JVM_FLAGS",
+            "default_value": "-XX:+UseG1GC -XX:+ParallelRefProcEnabled -XX:MaxGCPauseMillis=200 -XX:+UnlockExperimentalVMOptions -XX:+DisableExplicitGC -XX:+AlwaysPreTouch -XX:G1NewSizePercent=30 -XX:G1MaxNewSizePercent=40 -XX:G1HeapRegionSize=8M -XX:G1ReservePercent=20 -XX:G1HeapWastePercent=5 -XX:G1MixedGCCountTarget=4 -XX:InitiatingHeapOccupancyPercent=15 -XX:G1MixedGCLiveThresholdPercent=90 -XX:G1RSetUpdatingPauseTimePercent=5 -XX:SurvivorRatio=32 -XX:+PerfDisableSharedMem -XX:MaxTenuringThreshold=1",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string",
+            "field_type": "text"
+        }
+    ]
+}
